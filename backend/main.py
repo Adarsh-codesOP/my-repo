@@ -37,31 +37,35 @@ def init_upload(req: UploadInitRequest):
     # Path: uploads/{uuid}/{filename}
     file_path = f"{file_uuid}/{req.filename}"
     
-    # Create signed upload URL
-    # Note: supabase-py storage client might behave differently depending on version.
-    # We use 'create_signed_upload_url' if available, otherwise we might need a workaround or just verified policies.
-    # For simplicity in this demo, we'll try to get a signed URL for a specific path.
-    # Actually, Supabase Storage usually allows uploading to a path if Policy allows.
-    # For a stricter approach, we generate a signed URL.
-    
     try:
-        res = supabase.storage.from_("uploads").create_signed_upload_url(file_path)
-        # res typically contains 'signedURL' (absolute) or part of it.
-        # Check supabase-py docs: usually returns dict {'signedURL': ..., 'path': ..., 'validUntil': ...} or similar.
-        # If create_signed_upload_url implies GET, we might want CREATE.
-        # Supabase Python SDK mostly wraps PostgREST.
-        # Direct upload via signed URL is the standard AWS S3 pattern, Supabase supports it too.
+        # Debug: Check if bucket exists/is accessible (list files)
+        # print("DEBUG: Checking bucket access...")
+        # supabase.storage.from_("uploads").list()
         
-        # Let's assume standard behavior:
-        upload_url = res.get("signedURL")
+        print(f"DEBUG: Creating signed upload URL for {file_path}")
+        res = supabase.storage.from_("uploads").create_signed_upload_url(file_path)
+        print(f"DEBUG: Supabase Response: {res}")
+        
+        # Check for various error formats
+        if isinstance(res, dict):
+            if "error" in res:
+                raise HTTPException(status_code=500, detail=f"Supabase Error: {res['error']}")
+            upload_url = res.get("signedURL")
+        elif hasattr(res, 'error') and res.error:
+             # Some versions return an object
+             raise HTTPException(status_code=500, detail=f"Supabase Error: {res.error}")
+        else:
+             # Try accessing as dict if possible, or object
+             upload_url = getattr(res, "signedURL", None) or (res.get("signedURL") if isinstance(res, dict) else None)
+
         if not upload_url:
-             # Fallback if the method isn't exactly as expected or returns error
-             raise HTTPException(status_code=500, detail="Failed to generate upload URL")
+             raise HTTPException(status_code=500, detail=f"Failed to get URL. Raw response: {str(res)}")
              
         return UploadInitResponse(upload_url=upload_url, file_uuid=file_uuid)
     except Exception as e:
         print(f"Error generating upload URL: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        # Return the specific error to the client for debugging
+        raise HTTPException(status_code=500, detail=f"Backend Exception: {str(e)}")
 
 @app.post("/api/finalize", response_model=FinalizeResponse)
 def finalize_upload(req: FinalizeRequest):

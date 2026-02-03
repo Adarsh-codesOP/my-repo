@@ -1,0 +1,9 @@
+# CLI Dependencies
+requests
+
+# Backend Dependencies
+fastapi
+uvicorn
+supabase
+pydantic
+python-multipart

@@ -3,12 +3,12 @@ import sys
 import os
 import requests
 
-# Configuration (In a real app, this might come from env vars or config file)
-API_BASE_URL = "https://api.sendvia.cli/v1" # Placeholder
+# Default API URL (can be overridden by environment variable)
+DEFAULT_API_URL = "https://my-repo-la5t.onrender.com"
+API_BASE_URL = os.environ.get("SVC_API_URL", DEFAULT_API_URL).rstrip("/")
 
 def validate_file(file_path):
     """
-    Step 6: Local Validation Strategy
     Validates file existence, type, and permissions before network operations.
     """
     if not os.path.exists(file_path):
@@ -22,45 +22,91 @@ def validate_file(file_path):
     if not os.access(file_path, os.R_OK):
         print(f"Error: Permission denied reading '{file_path}'.")
         sys.exit(1)
-        
-    # Optional: Size check (e.g., 1GB limit)
-    size_mb = os.path.getsize(file_path) / (1024 * 1024)
-    if size_mb > 1024:
-        print(f"Error: File is too large ({size_mb:.2f}MB). Limit is 1GB.")
-        sys.exit(1)
 
 def handle_upload(args):
-    """
-    Step 8: Upload Endpoint Design (Client Side)
-    """
     file_path = args.file_path
     validate_file(file_path)
     
-    print(f"Read to upload: {file_path}")
-    print("Contacting server...")
+    filename = os.path.basename(file_path)
+    file_size = os.path.getsize(file_path)
     
-    # Mocking the interaction for now
-    # 1. Get Pre-signed URL
-    # response = requests.post(f"{API_BASE_URL}/upload", json={"filename": os.path.basename(file_path)})
-    # ...
+    print(f"Uploading '{filename}' ({file_size} bytes)...")
     
-    print(" Simon says: Upload feature not connected to live backend yet.")
-    print(" [MOCK] Upload successful. usage code: 8X2A")
+    try:
+        # Step 1: Initialize Upload
+        init_payload = {"filename": filename, "size_bytes": file_size}
+        res = requests.post(f"{API_BASE_URL}/api/upload", json=init_payload)
+        res.raise_for_status()
+        data = res.json()
+        
+        upload_url = data["upload_url"]
+        file_uuid = data["file_uuid"]
+        
+        # Step 2: Upload File Content to Storage
+        with open(file_path, 'rb') as f:
+            # Using simple PUT. For large files, stream upload is better.
+            put_res = requests.put(upload_url, data=f, headers={"Content-Type": "application/octet-stream"})
+            put_res.raise_for_status()
+            
+        # Step 3: Finalize
+        finalize_payload = {"file_uuid": file_uuid, "filename": filename}
+        fin_res = requests.post(f"{API_BASE_URL}/api/finalize", json=finalize_payload)
+        fin_res.raise_for_status()
+        
+        code = fin_res.json()["code"]
+        print(f"\nSuccess! Your code is: {code}")
+        print(f"To download: svc get {code}")
+        
+    except requests.exceptions.HTTPError as e:
+        print(f"Server Error: {e}")
+        try:
+            print(f"Details: {e.response.json()}")
+        except:
+            pass
+        sys.exit(1)
+    except Exception as e:
+        print(f"Error: {e}")
+        sys.exit(1)
 
 def handle_get(args):
-    """
-    Step 9: Download Endpoint Design (Client Side)
-    """
     code = args.code
-    print(f"Looking up code: {code}")
-    print("Contacting server...")
+    print(f"Resolving code '{code}'...")
     
-    # Mocking the interaction
-    # response = requests.get(f"{API_BASE_URL}/resolve/{code}")
-    # ...
-    
-    print(" Simon says: Download feature not connected to live backend yet.")
-    print(" [MOCK] File 'document.pdf' downloaded to current directory.")
+    try:
+        # Step 1: Resolve Code
+        res = requests.get(f"{API_BASE_URL}/api/resolve/{code}")
+        if res.status_code == 404:
+            print("Error: Code not found or expired.")
+            sys.exit(1)
+        res.raise_for_status()
+        
+        data = res.json()
+        download_url = data["download_url"]
+        original_filename = data["filename"]
+        
+        # Determine output filename (prevent partial overwrites ideally, but MVP overwrites)
+        output_path = original_filename
+        if os.path.exists(output_path):
+            # prompt or auto-rename? MVP: warn
+            print(f"Warning: '{output_path}' already exists and will be overwritten.")
+        
+        print(f"Downloading '{original_filename}'...")
+        
+        # Step 2: Download Stream
+        with requests.get(download_url, stream=True) as r:
+            r.raise_for_status()
+            with open(output_path, 'wb') as f:
+                for chunk in r.iter_content(chunk_size=8192): 
+                    f.write(chunk)
+                    
+        print(f"Saved to {os.path.abspath(output_path)}")
+        
+    except requests.exceptions.HTTPError as e:
+        print(f"Server Error: {e}")
+        sys.exit(1)
+    except Exception as e:
+        print(f"Error: {e}")
+        sys.exit(1)
 
 def main():
     parser = argparse.ArgumentParser(

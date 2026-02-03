@@ -2,25 +2,30 @@ import argparse
 import sys
 import os
 import requests
+import time
+from rich.console import Console
+from rich.progress import Progress, SpinnerColumn, TextColumn, BarColumn, DownloadColumn, TransferSpeedColumn
+from rich.panel import Panel
+from rich.text import Text
+from rich import print as rprint
 
-# Default API URL (can be overridden by environment variable)
+# Default API URL
 DEFAULT_API_URL = "https://my-repo-la5t.onrender.com"
 API_BASE_URL = os.environ.get("SVC_API_URL", DEFAULT_API_URL).rstrip("/")
 
+console = Console()
+
 def validate_file(file_path):
-    """
-    Validates file existence, type, and permissions before network operations.
-    """
     if not os.path.exists(file_path):
-        print(f"Error: File '{file_path}' does not exist.")
+        console.print(f"[bold red]Error:[/bold red] File '{file_path}' does not exist.")
         sys.exit(1)
     
     if os.path.isdir(file_path):
-        print(f"Error: '{file_path}' is a directory. Only single files are supported.")
+        console.print(f"[bold red]Error:[/bold red] '{file_path}' is a directory. Only single files are supported.")
         sys.exit(1)
         
     if not os.access(file_path, os.R_OK):
-        print(f"Error: Permission denied reading '{file_path}'.")
+        console.print(f"[bold red]Error:[/bold red] Permission denied reading '{file_path}'.")
         sys.exit(1)
 
 def handle_upload(args):
@@ -30,97 +35,138 @@ def handle_upload(args):
     filename = os.path.basename(file_path)
     file_size = os.path.getsize(file_path)
     
-    print(f"Uploading '{filename}' ({file_size} bytes)...")
-    
-    try:
-        # Step 1: Initialize Upload
-        init_payload = {"filename": filename, "size_bytes": file_size}
-        res = requests.post(f"{API_BASE_URL}/api/upload", json=init_payload)
-        res.raise_for_status()
-        data = res.json()
-        
-        upload_url = data["upload_url"]
-        file_uuid = data["file_uuid"]
-        
-        # Step 2: Upload File Content to Storage
-        with open(file_path, 'rb') as f:
-            # Using simple PUT. For large files, stream upload is better.
-            put_res = requests.put(upload_url, data=f, headers={"Content-Type": "application/octet-stream"})
-            put_res.raise_for_status()
-            
-        # Step 3: Finalize
-        finalize_payload = {"file_uuid": file_uuid, "filename": filename}
-        fin_res = requests.post(f"{API_BASE_URL}/api/finalize", json=finalize_payload)
-        fin_res.raise_for_status()
-        
-        code = fin_res.json()["code"]
-        print(f"\nSuccess! Your code is: {code}")
-        print(f"To download: svc get {code}")
-        
-    except requests.exceptions.HTTPError as e:
-        print(f"Server Error: {e}")
+    # 1. Init Upload with Spinner
+    with console.status(f"[bold green]Initializing upload for[/bold green] {filename}...", spinner="dots"):
         try:
-            print(f"Details: {e.response.json()}")
-        except:
-            pass
-        sys.exit(1)
+            init_payload = {"filename": filename, "size_bytes": file_size}
+            res = requests.post(f"{API_BASE_URL}/api/upload", json=init_payload)
+            res.raise_for_status()
+            data = res.json()
+            upload_url = data["upload_url"]
+            file_uuid = data["file_uuid"]
+        except Exception as e:
+            console.print(f"[bold red]Server Error during init:[/bold red] {e}")
+            sys.exit(1)
+
+    # 2. Upload with Progress Bar
+    try:
+        with open(file_path, 'rb') as f:
+            with Progress(
+                SpinnerColumn(),
+                TextColumn("[progress.description]{task.description}"),
+                BarColumn(),
+                TransferSpeedColumn(),
+                DownloadColumn(),
+                console=console
+            ) as progress:
+                task = progress.add_task(f"[cyan]Uploading[/cyan]", total=file_size)
+                
+                # Manual chunked upload logic to feed progress bar
+                # Note: requests.put takes a data generator.
+                # To bind it to rich progress, we wrap the file object.
+                
+                class ProgressFile:
+                    def __init__(self, file):
+                        self.file = file
+                    def read(self, size):
+                        data = self.file.read(size)
+                        progress.update(task, advance=len(data))
+                        return data
+
+                put_res = requests.put(
+                    upload_url, 
+                    data=ProgressFile(f), 
+                    headers={"Content-Type": "application/octet-stream"}
+                )
+                put_res.raise_for_status()
+
     except Exception as e:
-        print(f"Error: {e}")
+        console.print(f"[bold red]Upload failed:[/bold red] {e}")
         sys.exit(1)
+        
+    # 3. Finalize
+    with console.status("[bold green]Finalizing...[/bold green]", spinner="dots"):
+        try:
+            finalize_payload = {"file_uuid": file_uuid, "filename": filename}
+            fin_res = requests.post(f"{API_BASE_URL}/api/finalize", json=finalize_payload)
+            fin_res.raise_for_status()
+            code = fin_res.json()["code"]
+        except Exception as e:
+            console.print(f"[bold red]Finalization failed:[/bold red] {e}")
+            sys.exit(1)
+
+    # Success Output
+    panel = Panel(
+        Text.assemble(
+            ("Share Code: ", "bold cyan"),
+            (f"{code}\n", "bold yellow reverse"),
+            ("\nTo download run:\n", "dim"),
+            (f"svc get {code}", "bold white")
+        ),
+        title="[bold green]Upload Successful[/bold green]",
+        expand=False
+    )
+    console.print(panel)
 
 def handle_get(args):
     code = args.code
-    print(f"Resolving code '{code}'...")
     
-    try:
-        # Step 1: Resolve Code
-        res = requests.get(f"{API_BASE_URL}/api/resolve/{code}")
-        if res.status_code == 404:
-            print("Error: Code not found or expired.")
+    # 1. Resolve Code
+    with console.status(f"[bold cyan]Looking up code[/bold cyan] {code}...", spinner="dots"):
+        try:
+            res = requests.get(f"{API_BASE_URL}/api/resolve/{code}")
+            if res.status_code == 404:
+                console.print(f"[bold red]Error:[/bold red] Code '{code}' not found or expired.")
+                sys.exit(1)
+            res.raise_for_status()
+            data = res.json()
+            download_url = data["download_url"]
+            original_filename = data["filename"]
+        except Exception as e:
+            console.print(f"[bold red]Lookup failed:[/bold red] {e}")
             sys.exit(1)
-        res.raise_for_status()
-        
-        data = res.json()
-        download_url = data["download_url"]
-        original_filename = data["filename"]
-        
-        # Determine output filename (prevent partial overwrites ideally, but MVP overwrites)
-        output_path = original_filename
-        if os.path.exists(output_path):
-            # prompt or auto-rename? MVP: warn
-            print(f"Warning: '{output_path}' already exists and will be overwritten.")
-        
-        print(f"Downloading '{original_filename}'...")
-        
-        # Step 2: Download Stream
+
+    # Check existence
+    if os.path.exists(original_filename):
+        console.print(f"[bold yellow]Warning:[/bold yellow] '{original_filename}' already exists and will be overwritten.")
+
+    # 2. Download with Progress
+    try:
         with requests.get(download_url, stream=True) as r:
             r.raise_for_status()
-            with open(output_path, 'wb') as f:
-                for chunk in r.iter_content(chunk_size=8192): 
-                    f.write(chunk)
-                    
-        print(f"Saved to {os.path.abspath(output_path)}")
-        
-    except requests.exceptions.HTTPError as e:
-        print(f"Server Error: {e}")
-        sys.exit(1)
+            total_size = int(r.headers.get("content-length", 0))
+            
+            with Progress(
+                SpinnerColumn(),
+                TextColumn("[progress.description]{task.description}"),
+                BarColumn(),
+                TransferSpeedColumn(),
+                DownloadColumn(),
+                console=console
+            ) as progress:
+                task = progress.add_task(f"[green]Downloading {original_filename}[/green]", total=total_size)
+                
+                with open(original_filename, 'wb') as f:
+                    for chunk in r.iter_content(chunk_size=8192):
+                        f.write(chunk)
+                        progress.update(task, advance=len(chunk))
+                        
     except Exception as e:
-        print(f"Error: {e}")
+        console.print(f"[bold red]Download failed:[/bold red] {e}")
         sys.exit(1)
 
+    console.print(f"[bold green]✔[/bold green] Saved to [bold]{os.path.abspath(original_filename)}[/bold]")
+
+
 def main():
-    parser = argparse.ArgumentParser(
-        description="sendviacli (svc) - Secure, fast, single-file sharing."
-    )
-    subparsers = parser.add_subparsers(dest="command", help="Available commands")
+    parser = argparse.ArgumentParser(description="sendviacli (svc) - Secure, fast, single-file sharing.")
+    subparsers = parser.add_subparsers(dest="command")
     
-    # Upload Command
-    upload_parser = subparsers.add_parser("upload", help="Upload a file and get a short code")
-    upload_parser.add_argument("file_path", help="Path to the file to upload")
+    upload_parser = subparsers.add_parser("upload")
+    upload_parser.add_argument("file_path")
     
-    # Get Command
-    get_parser = subparsers.add_parser("get", help="Retrieve a file using a code")
-    get_parser.add_argument("code", help="The short code for the file")
+    get_parser = subparsers.add_parser("get")
+    get_parser.add_argument("code")
     
     args = parser.parse_args()
     
@@ -129,8 +175,10 @@ def main():
     elif args.command == "get":
         handle_get(args)
     else:
-        parser.print_help()
-        sys.exit(1)
+        # Show help nicely
+        console.print("[bold cyan]sendviacli (svc)[/bold cyan] - File sharing made simple.")
+        console.print("Start by uploading a file: [bold]svc upload <file>[/bold]")
+        sys.exit(0)
 
 if __name__ == "__main__":
     main()

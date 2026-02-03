@@ -50,16 +50,19 @@ def init_upload(req: UploadInitRequest):
         if isinstance(res, dict):
             if "error" in res:
                 raise HTTPException(status_code=500, detail=f"Supabase Error: {res['error']}")
-            upload_url = res.get("signedURL")
+            # Try multiple variations of the key
+            upload_url = res.get("signedUrl") or res.get("signed_url") or res.get("signedURL")
         elif hasattr(res, 'error') and res.error:
              # Some versions return an object
              raise HTTPException(status_code=500, detail=f"Supabase Error: {res.error}")
         else:
-             # Try accessing as dict if possible, or object
-             upload_url = getattr(res, "signedURL", None) or (res.get("signedURL") if isinstance(res, dict) else None)
+             # Try accessing as dict if possible, or object attributes
+             upload_url = getattr(res, "signedUrl", None) or \
+                          getattr(res, "signed_url", None) or \
+                          getattr(res, "signedURL", None)
 
         if not upload_url:
-             raise HTTPException(status_code=500, detail=f"Failed to get URL. Raw response: {str(res)}")
+             raise HTTPException(status_code=500, detail=f"Failed to get URL. Raw response keys: {list(res.keys()) if isinstance(res, dict) else 'Not a dict'}")
              
         return UploadInitResponse(upload_url=upload_url, file_uuid=file_uuid)
     except Exception as e:
